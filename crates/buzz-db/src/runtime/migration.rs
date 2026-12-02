@@ -1201,7 +1201,12 @@ mod postgres_tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        assert_eq!(migrations.len(), 116);
+        assert_eq!(migrations.len(), 117);
+        assert_eq!(migrations[116].version, 117);
+        assert!(migrations[116]
+            .sql
+            .as_str()
+            .contains("idx_event_mentions_read_own"));
         assert_eq!(migrations[115].version, 116);
         assert!(migrations[115]
             .sql

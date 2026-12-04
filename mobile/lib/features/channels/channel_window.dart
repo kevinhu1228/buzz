@@ -282,6 +282,9 @@ ChannelWindowStore mergeLiveChannelWindowEvent(
   NostrEvent event, {
   required bool isTimelineRow,
   bool retainOutsideWindow = false,
+  // A row a page read returned is history wherever its timestamp; only
+  // the older pages a window has yet to load can own it.
+  bool fromPage = false,
 }) {
   // A reply doesn't reach the main timeline itself — the root's "N replies" row
   // comes from this summary event, which the relay re-emits on every reply. It
@@ -342,7 +345,7 @@ ChannelWindowStore mergeLiveChannelWindowEvent(
       : oldestPage!.rows.last.event;
   if (!retainOutsideWindow &&
       oldest != null &&
-      (event.createdAt < oldest.createdAt ||
+      ((!fromPage && event.createdAt < oldest.createdAt) ||
           (oldestPage!.hasMore && _compareRelayOrder(event, oldest) >= 0))) {
     return current;
   }

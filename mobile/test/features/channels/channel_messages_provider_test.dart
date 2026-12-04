@@ -51,6 +51,309 @@ void test(String description, Future<void> Function() body) {
 }
 
 void main() {
+  group(
+    'a cold open confirms its first page once the live REQ is admitted',
+    () {
+      NostrEvent deletion(String id, String target) => NostrEvent(
+        id: id,
+        pubkey: 'alice',
+        createdAt: 30,
+        kind: EventKind.deletion,
+        tags: [
+          ['h', _channelId],
+          ['e', target],
+        ],
+        content: '',
+        sig: 'sig',
+      );
+
+      ({
+        _RecordingRelaySessionNotifier relay,
+        ProviderContainer container,
+        List<List<String>?> published,
+        List<String>? Function() ids,
+      })
+      open(List<Object> queryResults) {
+        final relay = _RecordingRelaySessionNotifier(
+          queryResults: queryResults,
+        );
+        final container = _buildContainer(relay);
+        addTearDown(container.dispose);
+        final provider = channelMessagesProvider(_channelId);
+        final published = <List<String>?>[];
+        container.listen(
+          provider,
+          (_, next) => published.add(next.value?.map((e) => e.id).toList()),
+        );
+        return (
+          relay: relay,
+          container: container,
+          published: published,
+          ids: () => container.read(provider).value?.map((e) => e.id).toList(),
+        );
+      }
+
+      test(
+        'history starts at once; the confirming read adds the gap',
+        () async {
+          final (:relay, :container, :published, :ids) = open([
+            [_event(id: 'a', createdAt: 10), _bounds()],
+            // Stored before admission, and backdated below the first page.
+            [
+              _event(id: 'a', createdAt: 10),
+              _event(id: 'gap', createdAt: 5),
+              _bounds(),
+            ],
+          ]);
+          await _pumpEventQueue();
+          expect(relay.operations, ['subscribe', 'query']);
+          expect(ids(), ['a']);
+          expect(relay.liveFilters.single.limit, 200);
+          published.clear();
+
+          relay.eose();
+          await _pumpEventQueue();
+          expect(relay.operations, ['subscribe', 'query', 'query']);
+          expect(ids(), ['gap', 'a']);
+          expect(published, hasLength(1), reason: 'one publish for the read');
+
+          // A later EOSE, as after a retry, does not read again.
+          relay.eose();
+          await _pumpEventQueue();
+          expect(relay.operations, hasLength(3));
+        },
+      );
+
+      test('a stale confirming read cannot take a row away', () async {
+        final (:relay, :container, :published, :ids) = open([
+          [
+            _event(id: 'b', createdAt: 20),
+            _event(id: 'a', createdAt: 10),
+            _bounds(),
+          ],
+          [
+            _event(id: 'gap', createdAt: 15),
+            _event(id: 'a', createdAt: 10),
+            _bounds(),
+          ],
+        ]);
+        await _pumpEventQueue();
+        relay.eose();
+        await _pumpEventQueue();
+        expect(ids(), ['a', 'gap', 'b']);
+      });
+
+      test('it removes a row only by the deletion it carries', () async {
+        final (:relay, :container, :published, :ids) = open([
+          [
+            _event(id: 'b', createdAt: 20),
+            _event(id: 'a', createdAt: 10),
+            _bounds(),
+          ],
+          [
+            _event(id: 'b', createdAt: 20),
+            _event(id: 'a', createdAt: 10),
+            deletion('delete-b', 'b'),
+            _bounds(),
+          ],
+        ]);
+        await _pumpEventQueue();
+        relay.eose();
+        await _pumpEventQueue();
+        final events = container
+            .read(channelMessagesProvider(_channelId))
+            .value!;
+        expect(formatTimeline(events).map((message) => message.id), ['a']);
+      });
+
+      test('an unchanged confirming read publishes nothing', () async {
+        final page = [_event(id: 'a', createdAt: 10), _bounds()];
+        final (:relay, :container, :published, :ids) = open([page, page]);
+        await _pumpEventQueue();
+        published.clear();
+        relay.eose();
+        await _pumpEventQueue();
+        expect(relay.operations, hasLength(3));
+        expect(published, isEmpty);
+      });
+
+      test('a live recount during the confirming read wins', () async {
+        final confirming = Completer<List<NostrEvent>>();
+        final (:relay, :container, :published, :ids) = open([
+          [
+            _event(id: 'root', createdAt: 10),
+            _summary(rootId: 'root', replyCount: 1),
+            _bounds(),
+          ],
+          confirming.future,
+        ]);
+        final notifier = container.read(
+          channelMessagesProvider(_channelId).notifier,
+        );
+        await _pumpEventQueue();
+        relay.eose();
+        await _pumpEventQueue();
+        // Same second as the read's snapshot, delivered while it is in flight.
+        relay.emit(_summary(rootId: 'root', replyCount: 3));
+        await _pumpEventQueue();
+        confirming.complete([
+          _event(id: 'root', createdAt: 10),
+          _summary(rootId: 'root', replyCount: 2),
+          _bounds(),
+        ]);
+        await _pumpEventQueue();
+        expect(notifier.threadSummaries['root']?.replyCount, 3);
+      });
+
+      test('its recount applies when nothing newer arrived', () async {
+        final (:relay, :container, :published, :ids) = open([
+          [
+            _event(id: 'root', createdAt: 10),
+            _summary(rootId: 'root', replyCount: 1),
+            _bounds(),
+          ],
+          [
+            _event(id: 'root', createdAt: 10),
+            _summary(rootId: 'root', replyCount: 2, createdAt: 21),
+            _bounds(),
+          ],
+        ]);
+        final notifier = container.read(
+          channelMessagesProvider(_channelId).notifier,
+        );
+        await _pumpEventQueue();
+        relay.eose();
+        await _pumpEventQueue();
+        expect(notifier.threadSummaries['root']?.replyCount, 2);
+      });
+
+      test('pages loaded before the EOSE stay', () async {
+        final (:relay, :container, :published, :ids) = open([
+          [
+            _event(id: 'b', createdAt: 20),
+            _bounds(hasMore: true, cursorCreatedAt: 20, cursorId: 'b'),
+          ],
+          [
+            _event(id: 'a', createdAt: 10),
+            _bounds(dTag: '${_channelId.toLowerCase()}:20:b'),
+          ],
+          [
+            _event(id: 'gap', createdAt: 25),
+            _event(id: 'b', createdAt: 20),
+            _bounds(hasMore: true, cursorCreatedAt: 20, cursorId: 'b'),
+          ],
+        ]);
+        await _pumpEventQueue();
+        await container
+            .read(channelMessagesProvider(_channelId).notifier)
+            .fetchOlder();
+        expect(ids(), ['a', 'b']);
+        relay.eose();
+        await _pumpEventQueue();
+        expect(ids(), ['a', 'b', 'gap']);
+      });
+
+      test('a retry confirms at the ready that follows it', () async {
+        final (:relay, :container, :published, :ids) = open([
+          [_event(id: 'a', createdAt: 10), _bounds()],
+          [
+            _event(id: 'gap', createdAt: 12),
+            _event(id: 'a', createdAt: 10),
+            _bounds(),
+          ],
+        ]);
+        await _pumpEventQueue();
+        relay.retry();
+        await _pumpEventQueue();
+        expect(relay.operations, hasLength(2), reason: 'not live yet');
+        relay.eose();
+        await _pumpEventQueue();
+        expect(ids(), ['a', 'gap']);
+      });
+
+      test('an EOSE before the first page confirms after it', () async {
+        final first = Completer<List<NostrEvent>>();
+        final (:relay, :container, :published, :ids) = open([
+          first.future,
+          [
+            _event(id: 'gap', createdAt: 12),
+            _event(id: 'a', createdAt: 10),
+            _bounds(),
+          ],
+        ]);
+        await _pumpEventQueue();
+        relay.eose();
+        await _pumpEventQueue();
+        expect(relay.operations, ['subscribe', 'query']);
+        first.complete([_event(id: 'a', createdAt: 10), _bounds()]);
+        await _pumpEventQueue();
+        expect(relay.operations, ['subscribe', 'query', 'query']);
+        expect(ids(), ['a', 'gap']);
+      });
+
+      test('a closed live REQ reads nothing more', () async {
+        final (:relay, :container, :published, :ids) = open([
+          [_event(id: 'a', createdAt: 10), _bounds()],
+        ]);
+        await _pumpEventQueue();
+        relay.closeLive('error: closed');
+        await _pumpEventQueue();
+        expect(relay.operations, ['subscribe', 'query']);
+        expect(ids(), ['a']);
+      });
+
+      test('a refused confirming read denies access', () async {
+        final denial = RelayException(403, 'restricted: not a channel member');
+        final (:relay, :container, :published, :ids) = open([
+          [_event(id: 'a', createdAt: 10), _bounds()],
+          denial,
+        ]);
+        await _pumpEventQueue();
+        relay.eose();
+        await _pumpEventQueue();
+        final state = container.read(channelMessagesProvider(_channelId));
+        expect(state.error, same(denial));
+        expect(state.value, isNull);
+      });
+
+      test(
+        'a reopen with history loaded subscribes, then reads once',
+        () async {
+          final page = [_event(id: 'a', createdAt: 10), _bounds()];
+          final (:relay, :container, :published, :ids) = open([
+            page,
+            page,
+            page,
+          ]);
+          await _pumpEventQueue();
+          relay.eose();
+          await _pumpEventQueue();
+          relay.operations.clear();
+          relay.setConnected(false);
+          await _pumpEventQueue();
+          relay.setConnected(true);
+          await _pumpEventQueue();
+          relay.eose();
+          await _pumpEventQueue();
+          expect(relay.operations, ['subscribe', 'query']);
+        },
+      );
+
+      test('the websocket fallback asks for its default 200', () async {
+        final (:relay, :container, :published, :ids) = open([
+          Exception('unsupported'),
+        ]);
+        relay.completeHistory([_event(id: 'a', createdAt: 10)]);
+        await _pumpEventQueue();
+        expect(ids(), ['a']);
+        expect(relay.historyFilters.single.limit, 200);
+        relay.eose();
+        await _pumpEventQueue();
+        expect(relay.operations, ['subscribe', 'query', 'fetch']);
+      });
+    },
+  );
+
   testWidgets('preview starts its read after one connected grace period', (
     tester,
   ) async {
@@ -7132,6 +7435,24 @@ class _RecordingRelaySessionNotifier extends RelaySessionNotifier {
       return Future.value(_historyResults.removeFirst());
     }
     return _history.future;
+  }
+
+  /// The live REQ's EOSE. Held until [eose], so a test that does not ask
+  /// for the confirming read leaves the query queue as it set it.
+  void Function(RelaySubscriptionStatus)? _status;
+  void eose() => _status?.call(RelaySubscriptionStatus.ready);
+  void retry() => _status?.call(RelaySubscriptionStatus.retrying);
+
+  @override
+  Future<void Function()> subscribeWithStatus(
+    NostrFilter filter,
+    void Function(NostrEvent) onEvent, {
+    void Function(String message)? onClosed,
+    required void Function(RelaySubscriptionStatus status) onStatusChanged,
+    bool resumeSince = true,
+  }) {
+    _status = onStatusChanged;
+    return subscribe(filter, onEvent, onClosed: onClosed);
   }
 
   @override

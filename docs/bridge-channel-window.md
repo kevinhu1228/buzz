@@ -131,6 +131,10 @@ Both kinds are relay-only: client submission is rejected at ingest.
   events land in a separate overlay, never spliced into pages.
 - Reconnect refetches page 0 and re-arms the live subscription
   (`since: now`); deeper pages need no repair path.
+- A cold open reads page 0 without waiting for the live subscription, then
+  reads it once more at that subscription's first EOSE, for what was stored
+  before the relay admitted it. That read only adds: a row it lacks stays
+  unless it carries that row's deletion.
 - Replies never enter the channel timeline; the thread panel uses the
   existing `thread_cursor` surface (#1418). Thread filters may opt into
   `include_aux` to append the same authorized two-hop reactions, edits, and

@@ -103,10 +103,30 @@ class _SyntheticSession extends RelaySessionNotifier {
     NostrFilter filter,
     void Function(NostrEvent) onEvent, {
     void Function(String message)? onClosed,
+  }) => subscribeWithStatus(
+    filter,
+    onEvent,
+    onClosed: onClosed,
+    onStatusChanged: (_) {},
+  );
+
+  @override
+  Future<void Function()> subscribeWithStatus(
+    NostrFilter filter,
+    void Function(NostrEvent) onEvent, {
+    void Function(String message)? onClosed,
+    required void Function(RelaySubscriptionStatus status) onStatusChanged,
+    bool resumeSince = true,
   }) {
     // Preserve the real subscription and buffer delivery implementation. This
     // fixture creates exactly one subscription, whose generated id is l-1.
-    final ready = super.subscribe(filter, onEvent, onClosed: onClosed);
+    final ready = super.subscribeWithStatus(
+      filter,
+      onEvent,
+      onClosed: onClosed,
+      onStatusChanged: onStatusChanged,
+      resumeSince: resumeSince,
+    );
     debugHandleMessage(['EOSE', 'l-1']);
     return ready;
   }

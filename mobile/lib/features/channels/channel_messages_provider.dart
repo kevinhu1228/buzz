@@ -47,6 +47,9 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
   bool _usingChannelWindow = false;
   ChannelPageCursor? _legacyHistoryCursor;
   bool _initialWindowQueryInFlight = false;
+
+  /// Non-null while a batch of events applies: whether it changed anything.
+  bool? _heldPublish;
   int _initVersion = 0;
   ChannelWindowStore _windowStore = const ChannelWindowStore.empty();
 
@@ -155,6 +158,10 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
   };
 
   void _publishSummaryChange() {
+    if (_heldPublish != null) {
+      _heldPublish = true;
+      return;
+    }
     final events = _lastKnownMessages;
     if (events != null) state = AsyncData(events.toList());
   }
@@ -262,32 +269,39 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
     _openRefusal = refusal;
     try {
       final session = ref.read(relaySessionProvider.notifier);
+      // A cold open reads history without waiting for the live REQ. The relay
+      // admits that REQ only after its access checks, so what is stored in
+      // between reaches neither; one more read once the REQ is live finds it.
+      // A reopen with history loaded subscribes first and reads once.
+      final early = !_hasLoadedHistory && !flatTimeline;
+      var live = false; // The REQ's first EOSE has come.
+      void Function()? confirm;
+      void onEvent(NostrEvent event) {
+        if (!_isCurrentInit(initVersion) || _accessDenial != null) return;
+        if (cacheScope != null &&
+            (event.channelId == null || event.channelId == channelId) &&
+            (event.kind == EventKind.deletion ||
+                event.kind == EventKind.nip29DeleteEvent ||
+                event.kind == EventKind.streamMessageEdit)) {
+          pruneSavedMessageTargets(ref, cacheScope, channelId, {
+            for (final tag in event.tags)
+              if (tag.length > 1 && tag[0] == 'e') tag[1],
+          }, edited: event.kind == EventKind.streamMessageEdit);
+        }
+        _handleLiveEvent(event);
+      }
 
-      try {
-        final unsubscribe = await session.subscribe(
-          NostrFilter(
+      Future<void> attachLive() async {
+        try {
+          final filter = NostrFilter(
             kinds: _channelLiveEventKinds,
             tags: {
               '#h': [channelId],
             },
             since: _currentUnixSeconds(),
             limit: 200,
-          ),
-          (event) {
-            if (!_isCurrentInit(initVersion) || _accessDenial != null) return;
-            if (cacheScope != null &&
-                (event.channelId == null || event.channelId == channelId) &&
-                (event.kind == EventKind.deletion ||
-                    event.kind == EventKind.nip29DeleteEvent ||
-                    event.kind == EventKind.streamMessageEdit)) {
-              pruneSavedMessageTargets(ref, cacheScope, channelId, {
-                for (final tag in event.tags)
-                  if (tag.length > 1 && tag[0] == 'e') tag[1],
-              }, edited: event.kind == EventKind.streamMessageEdit);
-            }
-            _handleLiveEvent(event);
-          },
-          onClosed: (message) {
+          );
+          void onClosed(String message) {
             if (!_isCurrentInit(initVersion) ||
                 !isRelayChannelAccessDenied(message)) {
               return;
@@ -306,18 +320,35 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
               cacheScope,
               openTimer ?? _openTimer?.running ?? refusal,
             );
-          },
-        );
-        if (!_isCurrentInit(initVersion)) {
-          unsubscribe();
-          return;
+          }
+
+          final unsubscribe = early
+              ? await session.subscribeWithStatus(
+                  filter,
+                  onEvent,
+                  onClosed: onClosed,
+                  onStatusChanged: (status) {
+                    if (status != RelaySubscriptionStatus.ready) return;
+                    live = true;
+                    confirm?.call();
+                  },
+                )
+              : await session.subscribe(filter, onEvent, onClosed: onClosed);
+          if (!_isCurrentInit(initVersion)) return unsubscribe();
+          _unsubscribe = unsubscribe;
+        } catch (error) {
+          if (!_isCurrentInit(initVersion)) return;
+          debugPrint(
+            '[ChannelMessagesNotifier] live subscription failed for $channelId: $error',
+          );
         }
-        _unsubscribe = unsubscribe;
-      } catch (error) {
+      }
+
+      if (early) {
+        unawaited(attachLive());
+      } else {
+        await attachLive();
         if (!_isCurrentInit(initVersion)) return;
-        debugPrint(
-          '[ChannelMessagesNotifier] live subscription failed for $channelId: $error',
-        );
       }
 
       openTimer = _hasLoadedHistory
@@ -362,9 +393,10 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
       openTimer?.finish();
       _openTimer = null;
       _openRefusal = null;
+      Future<void>? saved;
       if (ticket != null && _hasListeners) {
         unawaited(
-          saveMessagePage(
+          saved = saveMessagePage(
             ref,
             cache,
             ticket,
@@ -372,6 +404,21 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
             isCurrent: () => _isCurrentInit(initVersion),
           ),
         );
+      }
+      if (early && _usingChannelWindow) {
+        confirm = () {
+          if (!live || confirm == null || !_isCurrentInit(initVersion)) return;
+          confirm = null;
+          unawaited(
+            _confirmNewestPage(session, initVersion, wireEvents, onEvent, (
+              scope: cacheScope,
+              ticket: ticket,
+              cache: cache,
+              after: saved,
+            )),
+          );
+        };
+        confirm!();
       }
       _summaryRefreshes.resume();
       unawaited(_fillNotices());
@@ -447,61 +494,6 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
     final denial = AsyncError<List<NostrEvent>>(error, stackTrace);
     _accessDenial = denial;
     state = denial;
-  }
-
-  Future<(List<NostrEvent>, List<NostrEvent>)> _fetchNewestHistory(
-    RelaySessionNotifier session,
-    int initVersion,
-  ) async {
-    if (flatTimeline) {
-      _usingChannelWindow = false;
-      final history = await session.fetchHistory(
-        NostrFilters.messages(channelId),
-      );
-      history.sort(compareChannelTimelineEventsChronologically);
-      return (history, history.reversed.toList());
-    }
-    try {
-      _initialWindowQueryInFlight = true;
-      final pageVersion = ++_threadQuerySerial;
-      final wireEvents = await session.queryRelay([_channelWindowFilter(null)]);
-      if (!_isCurrentInit(initVersion)) {
-        return const (<NostrEvent>[], <NostrEvent>[]);
-      }
-      final page = parseChannelWindowResponse(wireEvents, channelId, null);
-      _initialWindowQueryInFlight = false;
-      _windowStore = replaceNewestChannelWindow(
-        _windowStore,
-        page,
-        retainLiveSummaryRootIds: _liveSummaryRootsDuringInitialWindowQuery,
-      );
-      _reconnectSummaries = const {};
-      _liveSummaryRootsDuringInitialWindowQuery.clear();
-      _pruneOffWindowReplies();
-      _usingChannelWindow = true;
-      _reconcilePageSummaries(page, pageVersion);
-      _reachedOldest = !channelWindowHasMore(_windowStore);
-      return (_windowEvents(), wireEvents);
-    } catch (error) {
-      if (!_isCurrentInit(initVersion)) rethrow;
-      _initialWindowQueryInFlight = false;
-      _liveSummaryRootsDuringInitialWindowQuery.clear();
-      // Legacy history would re-run the timed-out work another way.
-      // An access refusal must reach the outer cache-clearing handler. A
-      // second transport cannot turn that refusal into a transient failure.
-      if (isRelayDeadlineError(error) || isRelayChannelAccessDenied(error)) {
-        rethrow;
-      }
-      debugPrint(
-        '[ChannelMessagesNotifier] channel window unavailable for $channelId, falling back to WS history: $error',
-      );
-      _usingChannelWindow = false;
-      final history = await session.fetchHistory(
-        NostrFilters.messages(channelId),
-      );
-      history.sort(compareChannelTimelineEventsChronologically);
-      return (history, history.reversed.toList());
-    }
   }
 
   void _handleLiveEvent(
@@ -585,6 +577,10 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
     if (!_mergeWindowEventIntoStore(event, summaryVersion: summaryVersion)) {
       return;
     }
+    _heldPublish != null ? _heldPublish = true : _publishWindow();
+  }
+
+  void _publishWindow() {
     final windowEvents = _windowEvents();
     // Flattening already orders the window. Only merge and sort again when
     // there are retained deep-link events to include.
@@ -644,6 +640,7 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
       _windowStore,
       event,
       isTimelineRow: isTimelineRow,
+      fromPage: _heldPublish != null,
       // Deep-link roots stay visible independently of the newest window.
       // Keep their reply evidence under the same payload bounds as other roots.
       retainOutsideWindow:

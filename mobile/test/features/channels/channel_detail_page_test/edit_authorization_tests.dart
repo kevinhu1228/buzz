@@ -762,6 +762,20 @@ class _EditRelaySession extends RelaySessionNotifier {
     Duration timeout = const Duration(seconds: 8),
   }) async => const [];
 
+  // EOSE as the handle settles, as a fast relay sends it.
+  @override
+  Future<void Function()> subscribeWithStatus(
+    NostrFilter filter,
+    void Function(NostrEvent) onEvent, {
+    void Function(String message)? onClosed,
+    required void Function(RelaySubscriptionStatus status) onStatusChanged,
+    bool resumeSince = true,
+  }) async {
+    final unsubscribe = await subscribe(filter, onEvent, onClosed: onClosed);
+    onStatusChanged(RelaySubscriptionStatus.ready);
+    return unsubscribe;
+  }
+
   @override
   Future<void Function()> subscribe(
     NostrFilter filter,

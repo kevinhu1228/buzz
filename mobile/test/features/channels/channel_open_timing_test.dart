@@ -279,7 +279,7 @@ void main() {
     });
   });
 
-  test('a refusal before the history was asked for counts once', () {
+  test('a refused live REQ counts once, timed from the history request', () {
     fakeAsync((async) {
       final (:relay, :counts, :container, :opens) = _start(async);
       relay.refuseReq(
@@ -290,18 +290,19 @@ void main() {
       async.elapse(const Duration(seconds: 1));
       final open = opens().single;
       expect(open.failure, NetworkFailure.relayRefused);
-      expect(open.duration, isNull, reason: 'nothing timed it');
+      expect(open.duration, isNotNull, reason: 'history was already asked');
     });
   });
 
   for (final away in [false, true]) {
     test(
-      'a refusal that arrives before the history asks '
+      'a refusal that arrives while the live REQ is held '
       '${away ? 'after a move to the background is not counted' : 'in the foreground counts'}',
       () {
         fakeAsync((async) {
           final (:relay, :counts, :container, :opens) = _start(async);
           final req = relay.holdReq();
+          final held = relay.holdQuery();
           container.listen(channelMessagesProvider(_channel), (_, _) {});
           async.elapse(const Duration(milliseconds: 50));
           expect(relay.reqs, isNotEmpty);
@@ -314,7 +315,13 @@ void main() {
           );
           req.complete();
           async.elapse(const Duration(seconds: 1));
-          expect(relay.queries, isEmpty, reason: 'refused before the history');
+          held.complete();
+          async.elapse(const Duration(milliseconds: 50));
+          expect(
+            relay.queries,
+            isNotEmpty,
+            reason: 'history does not wait for the live REQ',
+          );
           if (away) {
             expect(
               opens(),
@@ -332,16 +339,16 @@ void main() {
   for (final asked in [false, true]) {
     for (final away in [false, true]) {
       test(
-        'a thread refusal ${asked ? 'during' : 'before'} the first history '
+        'a thread refusal ${asked ? 'during the first history' : 'while the live REQ is held'} '
         '${away ? 'after a move to the background is not counted' : 'counts one refused open'}',
         () {
           fakeAsync((async) {
             final (:relay, :counts, :container, :opens) = _start(async);
             final req = asked ? null : relay.holdReq();
-            final held = asked ? relay.holdQuery() : null;
+            final held = relay.holdQuery();
             container.listen(channelMessagesProvider(_channel), (_, _) {});
             async.elapse(const Duration(milliseconds: 50));
-            expect(relay.queries, asked ? isNotEmpty : isEmpty);
+            expect(relay.queries, isNotEmpty);
             final session = container.read(relaySessionProvider.notifier);
             if (away) {
               session.onAppPaused();
@@ -355,14 +362,14 @@ void main() {
                   StackTrace.current,
                 );
             req?.complete();
-            held?.complete();
+            held.complete();
             async.elapse(const Duration(seconds: 1));
             if (away) {
               expect(opens(), isEmpty, reason: 'it spanned the background');
             } else {
               final open = opens().single;
               expect(open.failure, NetworkFailure.relayRefused);
-              expect(open.duration, asked ? isNotNull : isNull);
+              expect(open.duration, isNotNull);
             }
           });
         },
@@ -457,7 +464,7 @@ void main() {
       expect(page.read().hasError, isTrue);
       final open = opens().single;
       expect(open.failure, NetworkFailure.relayRefused);
-      expect(open.duration, isNull, reason: 'nothing timed it');
+      expect(open.duration, lessThan(const Duration(seconds: 1)));
     });
   });
 
@@ -511,7 +518,11 @@ void main() {
         final open = opens().single;
         expect(open.failure, NetworkFailure.relayRefused);
         if (away) {
-          expect(open.duration, isNull, reason: 'it measured the time away');
+          expect(
+            open.duration,
+            lessThan(const Duration(seconds: 1)),
+            reason: 'the open after the return is a new one',
+          );
         } else {
           expect(
             open.duration,

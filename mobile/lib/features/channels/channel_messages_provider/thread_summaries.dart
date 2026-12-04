@@ -4,6 +4,13 @@ part of '../channel_messages_provider.dart';
 mixin _SummaryEditAuthority on Notifier<AsyncValue<List<NostrEvent>>> {
   EditAuthority _summaryEditAuthority(List<NostrEvent> events) =>
       readEditAuthority(ref, events);
+
+  Future<void> _savePage(
+    SavedMessageStore cache,
+    SavedMessageTicket ticket,
+    List<NostrEvent> events,
+    bool Function() isCurrent,
+  ) => saveMessagePage(ref, cache, ticket, events, isCurrent: isCurrent);
 }
 
 extension _ThreadSummaryState on ChannelMessagesNotifier {

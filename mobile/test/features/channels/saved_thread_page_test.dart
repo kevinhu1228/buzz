@@ -70,7 +70,25 @@ class _Relay extends RelaySessionNotifier {
       writerFilters.addAll(filters);
       return writerEvents;
     }
+    if (windowPages.isNotEmpty) return windowPages.removeFirst();
     return channelQuery.future;
+  }
+
+  /// Channel window pages, answered in order before [channelQuery].
+  final windowPages = Queue<Future<List<NostrEvent>>>();
+
+  // EOSE as the handle settles, as a fast relay sends it.
+  @override
+  Future<void Function()> subscribeWithStatus(
+    NostrFilter filter,
+    void Function(NostrEvent) onEvent, {
+    void Function(String message)? onClosed,
+    required void Function(RelaySubscriptionStatus status) onStatusChanged,
+    bool resumeSince = true,
+  }) async {
+    final unsubscribe = await subscribe(filter, onEvent, onClosed: onClosed);
+    onStatusChanged(RelaySubscriptionStatus.ready);
+    return unsubscribe;
   }
 
   @override
@@ -143,6 +161,95 @@ void main() {
     } while (elapsed.elapsed < const Duration(seconds: 2));
     return saved;
   }
+
+  test('a confirming read saves what it adds and keeps the rest', () async {
+    final a = _event('A', isRoot: true);
+    final b = _event('B', isRoot: true);
+    final gap = _event('Stored before the live REQ was admitted', isRoot: true);
+    final bounds = NostrEvent(
+      id: 'bounds',
+      pubkey: 'relay',
+      createdAt: 0,
+      kind: EventKind.channelWindowBounds,
+      tags: const [
+        ['d', 'channel:head'],
+      ],
+      content: '{"has_more":false,"next_cursor":null}',
+      sig: 'sig',
+    );
+    // The second read is from a replica that hasn't seen B yet.
+    relay.windowPages.addAll([
+      Future.value([b, a, bounds]),
+      Future.value([gap, a, bounds]),
+    ]);
+    container.listen(channelMessagesProvider('channel'), (_, _) {});
+    relay.connect();
+    await relay.subscribed.future;
+    for (var i = 0; i < 3; i++) {
+      await paint();
+    }
+    const page = (channelId: 'channel', rootId: '');
+    // The second save waits for the first and for its own frame.
+    for (var i = 0; i < 3; i++) {
+      await paint();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    final saved = await waitForSaved(page, [a, b, gap]);
+    expect(
+      saved?.map((event) => event.id),
+      unorderedEquals([a.id, b.id, gap.id]),
+    );
+
+    final previewProvider = savedChannelPreviewProvider('channel');
+    container.listen(previewProvider, (_, _) {});
+    final preview = await container.read(previewProvider.future);
+    expect(
+      preview?.events.map((event) => event.id),
+      unorderedEquals([a.id, b.id, gap.id]),
+    );
+  });
+
+  test('a live edit during the confirming read skips its save', () async {
+    final a = _event('A', isRoot: true);
+    final gap = _event('Gap', isRoot: true);
+    final edit = _event(
+      'A, edited',
+      kind: EventKind.streamMessageEdit,
+      deletionTarget: a.id,
+    );
+    final bounds = NostrEvent(
+      id: 'bounds',
+      pubkey: 'relay',
+      createdAt: 0,
+      kind: EventKind.channelWindowBounds,
+      tags: const [
+        ['d', 'channel:head'],
+      ],
+      content: '{"has_more":false,"next_cursor":null}',
+      sig: 'sig',
+    );
+    final confirming = Completer<List<NostrEvent>>();
+    relay.windowPages.addAll([
+      Future.value([a, bounds]),
+      confirming.future,
+    ]);
+    container.listen(channelMessagesProvider('channel'), (_, _) {});
+    relay.connect();
+    await relay.subscribed.future;
+    await paint();
+    const page = (channelId: 'channel', rootId: '');
+    expect(await waitForSaved(page, [a]), [a]);
+
+    relay.emit(edit);
+    confirming.complete([gap, a, bounds]);
+    for (var i = 0; i < 3; i++) {
+      await paint();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    // A save of the reads alone would bring back A's text from before the edit.
+    final saved = await store.read(store.capture(_scope, page));
+    expect(saved?.map((event) => event.id), isNot(contains(gap.id)));
+  });
 
   for (final lateRefusal in [false, true]) {
     test(

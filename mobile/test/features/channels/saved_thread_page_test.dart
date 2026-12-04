@@ -25,10 +25,12 @@ NostrEvent _event(
   int kind = EventKind.streamMessage,
   String? deletionTarget,
   bool isRoot = false,
+  int? createdAt,
 }) => NostrEvent.fromJson(
   signNostrEvent(
     secretKey:
         '0000000000000000000000000000000000000000000000000000000000000001',
+    createdAt: createdAt,
     kind: kind,
     content: content,
     tags: [
@@ -156,16 +158,23 @@ void main() {
           saved.every((event) => ids.contains(event.id))) {
         return saved;
       }
-      // Yield to the write worker while observing the durable result.
+      // Yield to the write worker, and draw the frame a save waits for.
+      await paint();
       await Future<void>.delayed(const Duration(milliseconds: 1));
     } while (elapsed.elapsed < const Duration(seconds: 2));
     return saved;
   }
 
   test('a confirming read saves what it adds and keeps the rest', () async {
-    final a = _event('A', isRoot: true);
-    final b = _event('B', isRoot: true);
-    final gap = _event('Stored before the live REQ was admitted', isRoot: true);
+    // Fixed times keep each read in relay order, newest first.
+    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final a = _event('A', isRoot: true, createdAt: now - 30);
+    final b = _event('B', isRoot: true, createdAt: now - 20);
+    final gap = _event(
+      'Stored before the live REQ was admitted',
+      isRoot: true,
+      createdAt: now - 10,
+    );
     final bounds = NostrEvent(
       id: 'bounds',
       pubkey: 'relay',
@@ -185,15 +194,8 @@ void main() {
     container.listen(channelMessagesProvider('channel'), (_, _) {});
     relay.connect();
     await relay.subscribed.future;
-    for (var i = 0; i < 3; i++) {
-      await paint();
-    }
     const page = (channelId: 'channel', rootId: '');
     // The second save waits for the first and for its own frame.
-    for (var i = 0; i < 3; i++) {
-      await paint();
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-    }
     final saved = await waitForSaved(page, [a, b, gap]);
     expect(
       saved?.map((event) => event.id),
@@ -210,8 +212,9 @@ void main() {
   });
 
   test('a live edit during the confirming read skips its save', () async {
-    final a = _event('A', isRoot: true);
-    final gap = _event('Gap', isRoot: true);
+    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final a = _event('A', isRoot: true, createdAt: now - 30);
+    final gap = _event('Gap', isRoot: true, createdAt: now - 10);
     final edit = _event(
       'A, edited',
       kind: EventKind.streamMessageEdit,

@@ -127,6 +127,7 @@ extension _ChannelHistoryPagination on ChannelMessagesNotifier {
     ]..sort(compareChannelTimelineEventsChronologically);
     final known = {for (final event in _windowEvents()) event.id};
     final summaries = channelWindowThreadSummaries(_windowStore);
+    final recounted = <String>{};
     bool? changed;
     _heldPublish = false;
     try {
@@ -143,9 +144,10 @@ extension _ChannelHistoryPagination on ChannelMessagesNotifier {
             : null;
         if (root == null ||
             (_threadQueryVersions[root] ?? 0) > pageVersion ||
-            _sameSummary(summaries[root], event)) {
+            _sameOrOlderSummary(summaries[root], event)) {
           continue;
         }
+        recounted.add(root);
         _handleLiveEvent(event, summaryVersion: pageVersion);
       }
     } finally {
@@ -161,17 +163,15 @@ extension _ChannelHistoryPagination on ChannelMessagesNotifier {
       channelId: channelId,
       rootId: '',
     ));
-    final recounted = {
-      for (final event in added)
-        if (event.kind == EventKind.channelThreadSummary)
-          event.getTagValue('e'),
-    };
+    // Only the recounts it applied replace the first read's.
+    bool kept(NostrEvent event, bool first) =>
+        event.kind != EventKind.channelThreadSummary ||
+        recounted.contains(event.getTagValue('e')) != first;
     final events = [
       for (final event in firstWire)
-        if (event.kind != EventKind.channelThreadSummary ||
-            !recounted.contains(event.getTagValue('e')))
-          event,
-      ...added,
+        if (kept(event, true)) event,
+      for (final event in added)
+        if (kept(event, false)) event,
     ];
     await save.after;
     await _savePage(
@@ -182,11 +182,17 @@ extension _ChannelHistoryPagination on ChannelMessagesNotifier {
     );
   }
 
-  bool _sameSummary(ChannelWindowThreadSummary? known, NostrEvent event) {
+  /// Whether a recount is what the window shows, or older by its last
+  /// reply, as from a lagging replica.
+  bool _sameOrOlderSummary(
+    ChannelWindowThreadSummary? known,
+    NostrEvent event,
+  ) {
     try {
       final next = parseChannelWindowThreadSummary(event);
-      return known != null &&
-          known.replyCount == next.replyCount &&
+      if (known == null) return false;
+      if ((next.lastReplyAt ?? 0) < (known.lastReplyAt ?? 0)) return true;
+      return known.replyCount == next.replyCount &&
           known.descendantCount == next.descendantCount &&
           known.lastReplyAt == next.lastReplyAt &&
           listEquals(known.participantPubkeys, next.participantPubkeys);

@@ -302,6 +302,7 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
             limit: 200,
           );
           void onClosed(String message) {
+            live = false;
             if (!_isCurrentInit(initVersion) ||
                 !isRelayChannelAccessDenied(message)) {
               return;

@@ -227,6 +227,58 @@ void main() {
         expect(notifier.threadSummaries['root']?.replyCount, 2);
       });
 
+      test('a recount older by its last reply leaves the count', () async {
+        final stale = NostrEvent(
+          id: 'stale-summary',
+          pubkey: 'relay',
+          createdAt: 30,
+          kind: EventKind.channelThreadSummary,
+          tags: const [
+            ['h', _channelId],
+            ['e', 'root'],
+          ],
+          content: jsonEncode({
+            'reply_count': 1,
+            'descendant_count': 1,
+            'last_reply_at': 10,
+            'participants': ['alice'],
+          }),
+          sig: 'sig',
+        );
+        final (:relay, :container, :published, :ids) = open([
+          [
+            _event(id: 'root', createdAt: 10),
+            _summary(rootId: 'root', replyCount: 2),
+            _bounds(),
+          ],
+          [_event(id: 'root', createdAt: 10), stale, _bounds()],
+        ]);
+        final notifier = container.read(
+          channelMessagesProvider(_channelId).notifier,
+        );
+        await _pumpEventQueue();
+        published.clear();
+        relay.eose();
+        await _pumpEventQueue();
+        expect(notifier.threadSummaries['root']?.replyCount, 2);
+        expect(published, isEmpty);
+      });
+
+      test(
+        'a close after the EOSE and before the page reads nothing more',
+        () async {
+          final first = Completer<List<NostrEvent>>();
+          final (:relay, :container, :published, :ids) = open([first.future]);
+          await _pumpEventQueue();
+          relay.eose();
+          relay.closeLive('error: closed');
+          first.complete([_event(id: 'a', createdAt: 10), _bounds()]);
+          await _pumpEventQueue();
+          expect(relay.operations, ['subscribe', 'query']);
+          expect(ids(), ['a']);
+        },
+      );
+
       test('pages loaded before the EOSE stay', () async {
         final (:relay, :container, :published, :ids) = open([
           [

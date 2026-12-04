@@ -334,7 +334,7 @@ async fn an_auto_join_edit_racing_a_demotion_is_refused() {
     assert!(
         !state
             .db
-            .get_channel_for_event_write(tenant.community(), channel_id)
+            .get_channel_for_event_write(buzz_db::Scope::Channel(tenant.community(), channel_id))
             .await
             .expect("channel")
             .auto_join
@@ -393,7 +393,7 @@ async fn an_auto_join_edit_and_an_ownership_change_do_not_deadlock() {
     assert!(
         state
             .db
-            .get_channel_for_event_write(tenant.community(), channel_id)
+            .get_channel_for_event_write(buzz_db::Scope::Channel(tenant.community(), channel_id))
             .await
             .expect("channel")
             .auto_join
